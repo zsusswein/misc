@@ -27,6 +27,11 @@ library(dplyr)
 
 ``` r
 library(ggplot2)
+```
+
+    ## Need help? Try Stackoverflow: https://stackoverflow.com/tags/ggplot2
+
+``` r
 library(purrr)
 library(mgcv)
 ```
