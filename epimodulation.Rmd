@@ -1,0 +1,243 @@
+---
+title: "Testing out \"epimodulation\""
+output: github_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Trying out Gibson et al.'s "epimodulation" technique to correct for peak structure @article{gibson2025improving}.
+I'm keeping this really simple and working on the final data and ignoring reporting structure to focus on the method.
+
+Starting with a very simple reproduction of their work on the US overall.
+
+```{r data}
+library(covidHubUtils)
+library(dplyr)
+library(ggplot2)
+library(purrr)
+library(mgcv)
+# Using v2.1.2
+library(scoringutils)
+library(tidyr)
+
+# Taken from Gibson et al. (2025)
+start_date <- as.Date("2020-07-14")
+end_date <- as.Date("2023-09-15") - (4 * 7)
+# Start fitting after 6 months to avoid dealing with short initial period
+date_seq <- seq(start_date + 180, end_date, by = 7)
+forecast_len <- 28
+
+hosps <- load_truth(
+    truth_source = "HealthData",
+    target_variable = "inc hosp"
+) |>
+    filter(
+        # Need to use a small state to keep hosp numbers manageable. If using US overall the cumsums get huge and
+        # thetas go to zero with no effect.
+        location_name == "Delaware",
+        target_end_date >= start_date,
+        target_end_date <= end_date + forecast_len
+    )
+
+
+hosps |>
+    ggplot(aes(target_end_date, value)) +
+    geom_point() +
+    theme_bw() +
+    labs(x = "Date of Hospital Visit", y = "Number of Hospital Visits")
+```
+
+
+Using more or less what @article{gibson2025improving} calls their "spline" model but souping it up a bit.
+They [use `mgcv` defaults](https://github.com/gcgibson1989/epimodulation/blob/fc4d494ff243e60e5a1e2819bc1c95e183bc663e/covid.R#L12): a thin plate regression spline and a Gaussian family.
+I tweak it to match what UKHSA originally recommended and we find works well: a GP on the trend of time and an NB family.
+
+```{r model}
+fit <- function(target_date, hosps) {
+    df <- hosps |>
+        # Use only the last 8 weeks of data to fit. Keeps things snappy.
+        filter(target_end_date <= target_date, target_end_date >= target_date - (8 * 7)) |>
+        mutate(t = as.numeric(target_end_date - min(target_end_date)))
+
+    k <- as.integer(nrow(df) / 5)
+
+    fit <- gam(value ~ s(t, bs = "gp", k = k, m = 3),
+        data = df, family = "nb", method = "REML"
+    )
+
+    preds <- predict(
+        fit,
+        newdata = data.frame(
+            t = max(df$t) + (1:forecast_len)
+        ),
+        type = "response"
+    )
+
+    data.frame(
+        target_end_date = seq(
+            from = target_date + 1,
+            by = 1,
+            length.out = forecast_len
+        ),
+        predicted_hosps = preds,
+        model_date = target_date
+    )
+}
+```
+
+
+The resultings fits seem about what I would expect -- reasonable enough forecasts up to the two-week-ahead horizon but still show characteristic overshoot on peaks further out.
+```{r forecast}
+fitted <- map_dfr(as.Date(date_seq), fit, hosps = hosps)
+
+fitted |>
+    left_join(
+        hosps,
+        by = c("target_end_date" = "target_end_date")
+    ) |>
+    ggplot() +
+    geom_point(aes(x = target_end_date, y = value)) +
+    geom_line(aes(target_end_date, predicted_hosps, color = as.factor(model_date)), show.legend = F) +
+    theme_bw() +
+    labs(x = "Date of Hospital Visit", y = "Predicted Number of Hospital Visits", color = "Model Date") +
+    scale_y_continuous(trans = "log")
+```
+
+Now to apply the epimodulation correction. They define it as $$\tilde{y}_{t:(t + k)} = \hat{y}_{t:(t + k)} \exp(-\theta \sum_{i=t + 1}^{k} \hat{y}_{i})$$
+where $\hat{y}$ are the original model forecasts, $\tilde{y}$ are the corrected forecasts, and $\theta$ is a parameter to be optimized.
+I'm still a little fuzzy on the time index $t$ but I believe it's looking back at forecasts from all previous weeks to inform the current forecast.
+This feels weird to me -- based on the theoretical argument in the paper for susceptible depletion as a mechanism I would have expected $\theta$ to be strongly time-varying especially across the scale of multiple seasons/waves -- but they find averaging over all previous weeks works better than using only recent weeks.
+
+```{r epimodulation}
+preds_modified <- data.frame()
+
+for (date in date_seq[10:length(date_seq)]) { # Start from 10th date to have enough history
+    preds_by_date <- fitted |>
+        # Use only predictions made before the target date
+        filter(model_date < date, model_date > (date - 7 * 8)) |>
+        inner_join(hosps, by = join_by(target_end_date)) |>
+        filter(!is.na(value), !is.na(predicted_hosps)) |> # Only use dates where we have truth data
+        arrange(model_date, target_end_date) |>
+        # Group by model_date and calculate cumsum within each forecast period
+        mutate(
+            day_ahead = as.numeric(target_end_date - model_date),
+            .by = model_date
+        ) |>
+        group_by(model_date) |>
+        mutate(cumsum_preds = cumsum(predicted_hosps)) |>
+        ungroup() |>
+        select(target_end_date, model_date, predicted_hosps, value, cumsum_preds)
+
+    loss_f <- function(log_theta) {
+        theta <- exp(log_theta)
+        p <- preds_by_date$predicted_hosps * exp(-theta * preds_by_date$cumsum_preds)
+        mean(abs(p - preds_by_date$value), na.rm = TRUE)
+    }
+
+    # Test the loss function at different theta values
+    if (date == date_seq[15]) { # Debug for one sample date
+        test_thetas <- seq(-10, 10, by = 0.1) # Adjusted range for proper cumsum values
+        test_losses <- sapply(test_thetas, loss_f)
+        cat("Loss function test for date", as.character(date), ":\n")
+
+        # Find the minimum
+        min_idx <- which.min(test_losses)
+        cat("Minimum at theta:", test_thetas[min_idx], "with loss:", test_losses[min_idx], "\n")
+
+        # Show a few around the minimum
+        show_idx <- max(1, min_idx - 2):min(length(test_thetas), min_idx + 2)
+        for (i in show_idx) {
+            cat("Theta:", test_thetas[i], "- Loss:", test_losses[i], "\n")
+        }
+
+        # Also show cumsum range
+        cat("Cumsum range:", range(preds_by_date$cumsum_preds), "\n")
+    }
+
+    optim_call <- optim(
+        -10,
+        method = "BFGS",
+        f = loss_f,
+    )
+
+    cat("Date:", format(as.Date(date), "%Y-%m-%d"), "- Theta:", optim_call$par, "- Convergence:", optim_call$convergence, "\n")
+
+    # Apply the correction to the current forecast
+    current_preds <- fitted |>
+        filter(model_date == date) |>
+        mutate(cumsum_preds = cumsum(predicted_hosps))
+
+    preds_modified <- bind_rows(preds_modified, current_preds |>
+        mutate(
+            theta = exp(optim_call$par),
+            epimodulated_hosps = predicted_hosps * exp(-theta * cumsum_preds)
+        ))
+}
+
+preds_modified |>
+    left_join(hosps, by = join_by(target_end_date)) |>
+    ggplot(aes(x = target_end_date)) +
+    geom_point(aes(y = value)) +
+    geom_line(aes(y = epimodulated_hosps, color = as.factor(model_date)), show.legend = F) +
+    theme_bw() +
+    labs(x = "Date of Hospital Visit", y = "Predicted Number of Hospital Visits") +
+    scale_y_continuous(trans = "log")
+
+
+preds_modified |>
+    select(model_date, theta) |>
+    distinct() |>
+    ggplot(aes(x = model_date, y = theta)) +
+    geom_line() +
+    theme_bw() +
+    labs(x = "Date of Hospital Visit", y = "Theta")
+
+preds_modified |>
+    ggplot(aes(x = target_end_date, group = model_date, y = exp(cumsum_preds * theta))) +
+    geom_line() +
+    theme_bw() +
+    labs(x = "Date of Hospital Visit", y = "Theta")
+```
+
+Visually these look better, which is confirmed by the scores. 
+These results roughly match those reported in the paper.
+But I do think it's noticeable that the linear scale improvement is larger than on the log scale.
+If I were doing this more seriously, I would do the above analysis on posterior draws.
+
+```{r score}
+preds_modified |>
+    left_join(hosps, by = join_by(target_end_date)) |>
+    select(original_spline = predicted_hosps, observed = value, epimodulated = epimodulated_hosps, target_end_date, model_date) |>
+    pivot_longer(c("original_spline", "epimodulated"),
+        names_to = "model",
+        values_to = "predicted"
+    ) |>
+    scoringutils::as_forecast_point() |>
+    score() |>
+    summarize_scores()
+
+preds_modified |>
+    left_join(hosps, by = join_by(target_end_date)) |>
+    select(original_spline = predicted_hosps, observed = value, epimodulated = epimodulated_hosps, target_end_date, model_date) |>
+    pivot_longer(c("original_spline", "epimodulated"),
+        names_to = "model",
+        values_to = "predicted"
+    ) |>
+    mutate(
+        predicted = log(predicted + 1e-6),
+        observed = log(observed + 1e-6)
+    ) |>
+    scoringutils::as_forecast_point() |>
+    score() |>
+    summarize_scores()
+```
+
+
+### A couple of notes
+
+* It took me a while to figure out that the method is very sensitive to the scale. I was initially testing on the US overall data where hospitalizations are much larger and the cumsum values blew up, leading to thetas of ~0 and no effect. I switched to Delaware data where hospitalizations are smaller and the method worked as expected. In hindsight this was maybe obvious because all the paper's analyses are on 1000s of admits.
+* I think the method would benefit from some form of regularization or smoothing of theta over time. I'm not quite sure how to do it, but from some quick testing I was getting better results moving the theta calculation over a window than over all history (this is different that the paper).
+* I do think this needs some more care in implementing than I did here. I imagine scoring on the log scale could be important if we care about catching the trough in a timely way.
+* Using absolute error inside the optim loss function seems reasonable but maybe other options could be better? Not sure if they've tested?
